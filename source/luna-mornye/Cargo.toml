@@ -1,0 +1,17 @@
+[package]
+name = "luna-mornye"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Luna's sidecar: a JSON-lines bridge from Luna (C#) to the Mornye backend and Mornye Link"
+
+[[bin]]
+name = "luna-mornye"
+path = "src/main.rs"
+
+[dependencies]
+mornye-desktop.workspace = true
+serde_json.workspace = true
+base64.workspace = true
