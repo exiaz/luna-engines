@@ -1,0 +1,204 @@
+name: Sync and publish Luna engines
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force rebuild and publish even if Mornye revision has not changed'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-engines
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check upstream Mornye release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $headers = @{ 'User-Agent' = 'luna-engines-sync' }
+          $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/mornyeapp/Mornye/releases/latest' -Headers $headers
+          $tag = [string]$release.tag_name
+          if ([string]::IsNullOrWhiteSpace($tag)) { throw 'Could not read latest Mornye release tag.' }
+          $commit = Invoke-RestMethod -Uri "https://api.github.com/repos/mornyeapp/Mornye/commits/$tag" -Headers $headers
+          $sha = [string]$commit.sha
+          if ($sha -notmatch '^[0-9a-f]{40}$') { throw "Unexpected Mornye commit sha: $sha" }
+          $appVer = ($tag -replace '^v', '') -replace '\+.*$', ''
+
+          $mainRs = Get-Content 'source/luna-mornye/src/main.rs' -Raw
+          $currentRev = ''
+          if ($mainRs -match 'const MORNYE_REV: &str = "([0-9a-f]{40})";') {
+            $currentRev = $matches[1]
+          }
+
+          $existing = gh release list --limit 1 --json tagName | ConvertFrom-Json
+          $hasRelease = ($existing.Count -gt 0)
+          $force = '${{ inputs.force }}' -eq 'true'
+          $needsBuild = ($sha -ne $currentRev) -or (-not $hasRelease) -or $force
+
+          Write-Host "Upstream tag: $tag ($sha), app_ver: $appVer"
+          Write-Host "Current pin:  $currentRev, has_release: $hasRelease, force: $force"
+          Write-Host "needs_build:  $needsBuild"
+
+          "needs_build=$($needsBuild.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "app_ver=$appVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Update Mornye pin and toolchain
+        if: steps.check.outputs.needs_build == 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sha = '${{ steps.check.outputs.sha }}'
+          $appVer = '${{ steps.check.outputs.app_ver }}'
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+          try {
+            $upstreamToolchain = Invoke-RestMethod -Uri "https://raw.githubusercontent.com/mornyeapp/Mornye/$sha/rust_backend/rust-toolchain.toml"
+            if ($upstreamToolchain -match 'channel\s*=\s*"([^"]+)"') {
+              $channel = $matches[1]
+              Write-Host "Using upstream Rust toolchain channel: $channel"
+              $tcPath = (Resolve-Path 'source/rust-toolchain.toml').Path
+              $tc = [IO.File]::ReadAllText($tcPath) -replace 'channel\s*=\s*"[^"]+"', "channel = `"$channel`""
+              [IO.File]::WriteAllText($tcPath, $tc, $utf8NoBom)
+
+              $cargoPath = (Resolve-Path 'source/Cargo.toml').Path
+              $cargo = [IO.File]::ReadAllText($cargoPath) -replace 'rust-version\s*=\s*"[^"]+"', "rust-version = `"$channel`""
+              [IO.File]::WriteAllText($cargoPath, $cargo, $utf8NoBom)
+            }
+          } catch {
+            Write-Warning "Could not read upstream rust-toolchain.toml: $_"
+          }
+
+          $cargoPath = (Resolve-Path 'source/Cargo.toml').Path
+          $cargo = [IO.File]::ReadAllText($cargoPath) -replace 'rev\s*=\s*"[0-9a-f]{40}"', "rev = `"$sha`""
+          [IO.File]::WriteAllText($cargoPath, $cargo, $utf8NoBom)
+
+          $mainPath = (Resolve-Path 'source/luna-mornye/src/main.rs').Path
+          $main = [IO.File]::ReadAllText($mainPath)
+          $main = $main -replace 'const MORNYE_REV: &str = "[0-9a-f]{40}";', "const MORNYE_REV: &str = `"$sha`";"
+          $main = $main -replace 'const MORNYE_APP_VERSION: &str = "[^"]+";', "const MORNYE_APP_VERSION: &str = `"$appVer`";"
+          [IO.File]::WriteAllText($mainPath, $main, $utf8NoBom)
+
+          Push-Location source
+          rustup show
+          cargo update
+          Pop-Location
+
+      - name: Build and test engines
+        if: steps.check.outputs.needs_build == 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location source
+          cargo test --release
+          cargo build --release
+          Pop-Location
+
+          Push-Location source/torrent
+          cargo build --release
+          Pop-Location
+
+          $mornyeLine = (& 'source/target/release/luna-mornye.exe' --version | Select-Object -First 1)
+          if ($LASTEXITCODE -ne 0 -or $mornyeLine -notmatch '^luna-mornye ') {
+            throw "Unexpected luna-mornye --version output: $mornyeLine"
+          }
+          $torrentLine = (& 'source/torrent/target/release/luna-torrent.exe' --version | Select-Object -First 1)
+          if ($LASTEXITCODE -ne 0 -or $torrentLine -notmatch '^luna-torrent ') {
+            throw "Unexpected luna-torrent --version output: $torrentLine"
+          }
+          Write-Host "Mornye:  $mornyeLine"
+          Write-Host "Torrent: $torrentLine"
+
+      - name: Commit updated source
+        if: steps.check.outputs.needs_build == 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $changes = git status --porcelain source/
+          if ([string]::IsNullOrWhiteSpace($changes)) {
+            Write-Host 'No source changes to commit.'
+            exit 0
+          }
+          $tag = '${{ steps.check.outputs.tag }}'
+          $sha7 = ('${{ steps.check.outputs.sha }}').Substring(0, 7)
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add source/
+          git commit -m "Sync Mornye engine to $tag ($sha7)"
+          git push origin HEAD:main
+
+      - name: Publish GitHub Release and engines.json
+        if: steps.check.outputs.needs_build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = $env:GITHUB_REPOSITORY
+          $tag = '${{ steps.check.outputs.tag }}'
+          $sha = '${{ steps.check.outputs.sha }}'
+
+          $build = [long](Get-Date).ToUniversalTime().ToString('yyyyMMddHH')
+          while ($true) {
+            gh release view "engines-$build" *> $null
+            if ($LASTEXITCODE -ne 0) { break }
+            $build++
+          }
+
+          $relTag = "engines-$build"
+          $base = "https://github.com/$repo/releases/download/$relTag"
+          $dist = Join-Path $env:RUNNER_TEMP "dist-$build"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+          $specs = @(
+            @{ name = 'torrent'; path = 'source/torrent/target/release/luna-torrent.exe' },
+            @{ name = 'mornye'; path = 'source/target/release/luna-mornye.exe' }
+          )
+
+          $manifest = [ordered]@{}
+          $files = @()
+          foreach ($s in $specs) {
+            $name = $s.name
+            $src = $s.path
+            $line = (& $src --version | Select-Object -First 1).Trim()
+            $version = ($line -replace "^luna-$name\s+", '')
+            $copy = Join-Path $dist "luna-$name.exe"
+            Copy-Item $src $copy -Force
+            $item = Get-Item $copy
+            $manifest[$name] = [ordered]@{
+              build = $build
+              version = $version
+              url = "$base/luna-$name.exe"
+              sha256 = (Get-FileHash $copy -Algorithm SHA256).Hash.ToLower()
+              size = $item.Length
+            }
+            $files += $copy
+          }
+
+          $jsonPath = Join-Path $dist 'engines.json'
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [IO.File]::WriteAllText($jsonPath, ($manifest | ConvertTo-Json -Depth 4), $utf8NoBom)
+          $files += $jsonPath
+
+          Write-Host "Publishing $relTag..."
+          Get-Content $jsonPath | Write-Host
+          gh release create $relTag @files --title "Engines $build (Mornye $tag)" --notes "Automated build synced with mornyeapp/Mornye $tag ($sha)." --latest
+          if ($LASTEXITCODE -ne 0) { throw 'gh release create failed.' }

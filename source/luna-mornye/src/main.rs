@@ -11,6 +11,8 @@ use std::io::{BufRead, Write};
 
 /// The Mornye commit this build links. Keep in step with `engine/Cargo.toml`.
 const MORNYE_REV: &str = "9123a2d798d9c044fdf3321f8b90c845ea3c20c6";
+/// The Mornye app version this build targets. Reported to extensions on init.
+const MORNYE_APP_VERSION: &str = "5.4.5";
 
 fn main() {
     let arg = std::env::args().nth(1).unwrap_or_default();
@@ -82,7 +84,11 @@ fn handle(line: &str) -> Result<(), String> {
                 return Err("init needs a config object".into());
             }
             INITIALIZED.store(true, std::sync::atomic::Ordering::SeqCst);
-            let config = request["config"].to_string();
+            let mut cfg = request["config"].clone();
+            if let Some(obj) = cfg.as_object_mut() {
+                obj.insert("app_version".into(), json!(MORNYE_APP_VERSION));
+            }
+            let config = cfg.to_string();
             // SAFETY: pointer and length describe a live String for the duration of the call.
             unsafe {
                 mornye_desktop::mornye_init(Some(on_callback), config.as_ptr(), config.len())
