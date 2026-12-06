@@ -133,7 +133,8 @@ jobs:
         if: steps.check.outputs.needs_build == 'true'
         run: |
           $ErrorActionPreference = 'Stop'
-          $changes = git status --porcelain source/
+          $tracked = @('source/Cargo.toml', 'source/Cargo.lock', 'source/rust-toolchain.toml', 'source/luna-mornye/src/main.rs')
+          $changes = git status --porcelain -- @tracked
           if ([string]::IsNullOrWhiteSpace($changes)) {
             Write-Host 'No source changes to commit.'
             exit 0
@@ -142,7 +143,7 @@ jobs:
           $sha7 = ('${{ steps.check.outputs.sha }}').Substring(0, 7)
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add source/
+          git add -- @tracked
           git commit -m "Sync Mornye engine to $tag ($sha7)"
           git push origin HEAD:main
 
