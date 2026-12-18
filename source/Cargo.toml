@@ -12,16 +12,16 @@ license = "LGPL-3.0-only"
 publish = false
 
 [workspace.dependencies]
-mornye-desktop = { git = "https://github.com/mornyeapp/Mornye", rev = "299321ddaf145a60f985af6993b9b5e2b6038601" }
+mornye-desktop = { git = "https://github.com/mornyeapp/Mornye", rev = "e01686b8fe5e2bb1d50d3710b1934c5474de58a0" }
 serde_json = "1.0"
 base64 = "0.23"
 
 # Mornye's own workspace patches these crates (Android statx, Windows UNC paths). A git dependency does not
 # inherit [patch], so repeat them here from the same commit.
 [patch.crates-io]
-rustix = { git = "https://github.com/mornyeapp/Mornye", rev = "299321ddaf145a60f985af6993b9b5e2b6038601" }
-libusb1-sys = { git = "https://github.com/mornyeapp/Mornye", rev = "299321ddaf145a60f985af6993b9b5e2b6038601" }
-cap-primitives = { git = "https://github.com/mornyeapp/Mornye", rev = "299321ddaf145a60f985af6993b9b5e2b6038601" }
+rustix = { git = "https://github.com/mornyeapp/Mornye", rev = "e01686b8fe5e2bb1d50d3710b1934c5474de58a0" }
+libusb1-sys = { git = "https://github.com/mornyeapp/Mornye", rev = "e01686b8fe5e2bb1d50d3710b1934c5474de58a0" }
+cap-primitives = { git = "https://github.com/mornyeapp/Mornye", rev = "e01686b8fe5e2bb1d50d3710b1934c5474de58a0" }
 
 [profile.release]
 opt-level = "s"

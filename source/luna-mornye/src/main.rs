@@ -10,9 +10,9 @@ use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 
 /// The Mornye commit this build links. Keep in step with `engine/Cargo.toml`.
-const MORNYE_REV: &str = "299321ddaf145a60f985af6993b9b5e2b6038601";
+const MORNYE_REV: &str = "e01686b8fe5e2bb1d50d3710b1934c5474de58a0";
 /// The Mornye app version this build targets. Reported to extensions on init.
-const MORNYE_APP_VERSION: &str = "5.5.1";
+const MORNYE_APP_VERSION: &str = "5.5.5";
 
 fn main() {
     let arg = std::env::args().nth(1).unwrap_or_default();
