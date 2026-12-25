@@ -22,7 +22,7 @@ use std::{
         Arc, Mutex, RwLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -67,6 +67,11 @@ fn pwrite_file(f: &File, offset: u64, buf: &[u8]) -> anyhow::Result<()> {
     Ok(f.write_all_at(buf, offset)?)
 }
 
+// Windows: 112 ERROR_DISK_FULL, 39 ERROR_HANDLE_DISK_FULL. Works on every error text, also where librqbit gives text only.
+fn disk_full(error: &str) -> bool {
+    error.contains("(os error 112)") || error.contains("(os error 39)")
+}
+
 struct SharedFsInner {
     fs: Mutex<FilesystemStorage>,
     rel_paths: RwLock<Vec<Option<PathBuf>>>,
@@ -75,16 +80,20 @@ struct SharedFsInner {
     write_slots: RwLock<Vec<RwLock<Option<File>>>>,
     fs_taken: AtomicBool,
     has_write: AtomicBool,
+    // The disk had no room for the full length of a file. librqbit only logs that and downloads until the disk is full.
+    no_room: AtomicBool,
 }
 
 impl SharedFsInner {
-    fn release_write_handles(&self, output_folder: &Path) {
-        {
-            let mut out = self.output_folder.write().unwrap();
-            if out.is_none() {
-                *out = Some(output_folder.to_path_buf());
-            }
+    fn set_output_folder(&self, output_folder: &Path) {
+        let mut out = self.output_folder.write().unwrap();
+        if out.is_none() {
+            *out = Some(output_folder.to_path_buf());
         }
+    }
+
+    fn release_write_handles(&self, output_folder: &Path) {
+        self.set_output_folder(output_folder);
         if !self.has_write.load(Ordering::Acquire) {
             return;
         }
@@ -121,9 +130,26 @@ impl SharedFsInner {
 #[derive(Clone, Default)]
 struct SharedFsStorageFactory {
     registry: Arc<Mutex<HashMap<usize, Weak<SharedFsInner>>>>,
+    #[cfg(test)]
+    writes_left: Arc<std::sync::atomic::AtomicI64>, // 0 or less: every write fails like on a full disk
 }
 
 impl SharedFsStorageFactory {
+    fn set_output_folder(&self, id: usize, output_folder: &Path) {
+        let weak = {
+            let reg = self.registry.lock().unwrap();
+            match reg.get(&id).cloned() {
+                Some(w) => w,
+                None => return,
+            }
+        };
+        if let Some(inner) = weak.upgrade() {
+            inner.set_output_folder(output_folder);
+        } else {
+            self.registry.lock().unwrap().remove(&id);
+        }
+    }
+
     fn release_write_handles(&self, id: usize, output_folder: &Path) {
         let weak = {
             let reg = self.registry.lock().unwrap();
@@ -144,6 +170,8 @@ struct SharedFsStorage {
     id: usize,
     inner: Arc<SharedFsInner>,
     registry: Arc<Mutex<HashMap<usize, Weak<SharedFsInner>>>>,
+    #[cfg(test)]
+    writes_left: Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl StorageFactory for SharedFsStorageFactory {
@@ -163,6 +191,7 @@ impl StorageFactory for SharedFsStorageFactory {
             write_slots: RwLock::new(Vec::new()),
             fs_taken: AtomicBool::new(false),
             has_write: AtomicBool::new(true),
+            no_room: AtomicBool::new(false),
         });
         self.registry
             .lock()
@@ -172,6 +201,8 @@ impl StorageFactory for SharedFsStorageFactory {
             id: shared.id,
             inner,
             registry: self.registry.clone(),
+            #[cfg(test)]
+            writes_left: self.writes_left.clone(),
         })
     }
 
@@ -248,6 +279,13 @@ impl TorrentStorage for SharedFsStorage {
     }
 
     fn pwrite_all(&self, file_id: usize, offset: u64, buf: &[u8]) -> anyhow::Result<()> {
+        #[cfg(test)]
+        if self.writes_left.fetch_sub(1, Ordering::AcqRel) <= 0 {
+            return Err(std::io::Error::from_raw_os_error(112).into());
+        }
+        if self.inner.no_room.load(Ordering::Acquire) {
+            return Err(std::io::Error::from_raw_os_error(112).into());
+        }
         if !self.inner.fs_taken.load(Ordering::Acquire) {
             self.inner.has_write.store(true, Ordering::Release);
             return self.inner.fs.lock().unwrap().pwrite_all(file_id, offset, buf);
@@ -266,6 +304,9 @@ impl TorrentStorage for SharedFsStorage {
         let path = self.inner.full_path(file_id)?;
         let mut g = slot.write().unwrap();
         if g.is_none() {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
             let f = OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -301,6 +342,27 @@ impl TorrentStorage for SharedFsStorage {
     }
 
     fn ensure_file_length(&self, file_id: usize, length: u64) -> anyhow::Result<()> {
+        let r = self.set_file_length(file_id, length);
+        if r.as_ref().is_err_and(|e| disk_full(&format!("{e:?}"))) {
+            self.inner.no_room.store(true, Ordering::Release);
+        }
+        r
+    }
+
+    fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
+        // librqbit calls take() during Initializing -> Paused -> Live; share the active inner without dropping handles.
+        Ok(Box::new(SharedFsStorage {
+            id: self.id,
+            inner: self.inner.clone(),
+            registry: self.registry.clone(),
+            #[cfg(test)]
+            writes_left: self.writes_left.clone(),
+        }))
+    }
+}
+
+impl SharedFsStorage {
+    fn set_file_length(&self, file_id: usize, length: u64) -> anyhow::Result<()> {
         if !self.inner.fs_taken.load(Ordering::Acquire) {
             return self
                 .inner
@@ -319,6 +381,9 @@ impl TorrentStorage for SharedFsStorage {
         if let Some(f) = g.as_ref() {
             f.set_len(length)?;
         } else {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
             let f = OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -328,36 +393,6 @@ impl TorrentStorage for SharedFsStorage {
             f.set_len(length)?;
         }
         Ok(())
-    }
-
-    fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
-        let fs_taken_box = self.inner.fs.lock().unwrap().take()?;
-        let _ = fs_taken_box;
-        if let Some(out) = self.inner.output_folder.read().unwrap().clone() {
-            let _ = out;
-        }
-        let next_fs = {
-            let g = self.inner.fs.lock().unwrap();
-            // fs.take() returns a FilesystemStorage with the same output_folder and empty opened_files after we drop handles.
-            g.take()?
-        };
-        let _ = next_fs;
-        // Clear any cached handles on the old inner; return a fresh SharedFsStorage sharing the same inner state.
-        let rslots = self.inner.read_slots.read().unwrap();
-        for s in rslots.iter() {
-            *s.write().unwrap() = None;
-        }
-        let wslots = self.inner.write_slots.read().unwrap();
-        for s in wslots.iter() {
-            *s.write().unwrap() = None;
-        }
-        self.inner.fs_taken.store(true, Ordering::Release);
-        self.inner.has_write.store(false, Ordering::Release);
-        Ok(Box::new(SharedFsStorage {
-            id: self.id,
-            inner: self.inner.clone(),
-            registry: self.registry.clone(),
-        }))
     }
 }
 
@@ -372,7 +407,39 @@ fn state_name(h: &Arc<ManagedTorrent>) -> (&'static str, Value) {
         TorrentStatsState::Live if h.metadata.load().is_none() => "metadata",
         TorrentStatsState::Live => "downloading",
     };
-    (name, st.error.map(Value::from).unwrap_or(Value::Null))
+    let error = st.error.map(|e| {
+        if disk_full(&e) { "The disk is full. Free some space, then press Resume.".to_string() } else { e }
+    });
+    (name, error.map(Value::from).unwrap_or(Value::Null))
+}
+
+// librqbit tries a lost peer again after about 10 s, 1 min, 6 min, 36 min and then every 1 to 2 hours. After a long outage a download would
+// sit at speed 0 for that time, so one that has no peer for this long starts its search afresh (trackers, DHT, all known addresses).
+const SEARCH_AGAIN: Duration = Duration::from_secs(300);
+
+async fn search_again(session: &Arc<Session>, alone: &mut HashMap<usize, Instant>, wait: Duration) {
+    let lonely: Vec<_> = session.with_torrents(|it| {
+        it.filter(|(_, h)| {
+            state_name(h).0 == "downloading" && h.stats().live.is_some_and(|l| l.snapshot.peer_stats.live == 0)
+        })
+        .map(|(id, h)| (id, h.clone()))
+        .collect()
+    });
+    alone.retain(|id, _| lonely.iter().any(|(i, _)| i == id));
+    let mut due = Vec::new();
+    for (id, h) in lonely {
+        let since = alone.entry(id).or_insert_with(Instant::now);
+        if since.elapsed() >= wait {
+            *since = Instant::now();
+            due.push(h);
+        }
+    }
+    for h in due {
+        // A torrent that the user paused just now refuses the pause, so it is not started again.
+        if session.pause(&h).await.is_ok() {
+            let _ = session.unpause(&h).await;
+        }
+    }
 }
 
 fn item(id: usize, h: &Arc<ManagedTorrent>) -> Value {
@@ -391,6 +458,7 @@ fn item(id: usize, h: &Arc<ManagedTorrent>) -> Value {
         "id": id, "hash": h.info_hash().as_string(), "name": h.name().unwrap_or_default(),
         "state": state, "error": error, "total": st.total_bytes, "done": st.progress_bytes,
         "uploaded": st.uploaded_bytes, "down_bps": down, "up_bps": up, "peers": peers, "eta": eta,
+        "output_folder": h.output_folder().to_string_lossy(),
     })
 }
 
@@ -659,8 +727,14 @@ async fn handle(
                 }
             };
             match resp {
-                AddTorrentResponse::Added(id, h) => Ok(json!({"added": true, "item": item(id, &h)})),
-                AddTorrentResponse::AlreadyManaged(id, h) => Ok(json!({"added": false, "item": item(id, &h)})),
+                AddTorrentResponse::Added(id, h) => {
+                    storage.set_output_folder(id, h.output_folder());
+                    Ok(json!({"added": true, "item": item(id, &h)}))
+                }
+                AddTorrentResponse::AlreadyManaged(id, h) => {
+                    storage.set_output_folder(id, h.output_folder());
+                    Ok(json!({"added": false, "item": item(id, &h)}))
+                }
                 AddTorrentResponse::ListOnly(_) => Err("list only".into()),
             }
         }
@@ -769,11 +843,17 @@ async fn main() {
             return;
         }
     };
+    session.with_torrents(|it| {
+        for (id, h) in it {
+            storage_factory.set_output_folder(id, h.output_folder());
+        }
+    });
     session.ratelimits.set_download_bps(limit(&first["down_bps"]));
     session.ratelimits.set_upload_bps(limit(&first["up_bps"]));
     send(json!({"kind": "ready"}));
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut last = String::new();
+    let mut alone = HashMap::new();
     let tasks: Arc<Mutex<HashMap<u64, tokio::task::AbortHandle>>> = Arc::new(Mutex::new(HashMap::new()));
     let probed: Arc<Mutex<HashMap<String, Probed>>> = Arc::new(Mutex::new(HashMap::new()));
     loop {
@@ -809,6 +889,7 @@ async fn main() {
                 tasks.lock().unwrap().insert(id, jh.abort_handle());
             }
             _ = tick.tick() => {
+                search_again(&session, &mut alone, SEARCH_AGAIN).await;
                 // Release write handles on completed/paused torrents and push updates only when something changed.
                 let items = session.with_torrents(|it| {
                     it.map(|(id, h)| {
@@ -857,6 +938,164 @@ mod tests {
         out
     }
 
+    fn test_factory() -> SharedFsStorageFactory {
+        let sf = SharedFsStorageFactory::default();
+        sf.writes_left.store(i64::MAX, Ordering::Release);
+        sf
+    }
+
+    // A session on this computer only: no DHT, no trackers, no local discovery. Port 0 is a random one.
+    async fn loopback_session(dir: &Path, port: u16, sf: &SharedFsStorageFactory) -> Arc<Session> {
+        let opts = SessionOptions {
+            dht: None,
+            disable_trackers: true,
+            disable_local_service_discovery: true,
+            persistence: None,
+            default_storage_factory: Some(sf.clone().boxed()),
+            listen: Some(ListenerOptions {
+                mode: ListenerMode::TcpOnly,
+                listen_addr: SocketAddr::from(([127, 0, 0, 1], port)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        Session::new_with_opts(dir.to_path_buf(), opts).await.unwrap()
+    }
+
+    async fn add_from(session: &Arc<Session>, torrent: &[u8], dest: &Path, peer: Option<SocketAddr>) -> Arc<ManagedTorrent> {
+        let opts = AddTorrentOptions {
+            overwrite: true,
+            output_folder: Some(dest.to_string_lossy().into_owned()),
+            initial_peers: peer.map(|p| vec![p]),
+            ..Default::default()
+        };
+        session.add_torrent(AddTorrent::from_bytes(torrent.to_vec()), Some(opts)).await.unwrap().into_handle().unwrap()
+    }
+
+    // One folder with a file of `len` bytes that do not repeat, and its .torrent.
+    async fn seed_file(dir: &Path, name: &str, len: usize) -> (Vec<u8>, Vec<u8>) {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ len as u64;
+        let data: Vec<u8> = (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        let path = dir.join(name);
+        std::fs::write(&path, &data).unwrap();
+        let opts = librqbit::CreateTorrentOptions { piece_length: Some(65536), ..Default::default() };
+        let t = librqbit::create_torrent(&path, opts, &librqbit::spawn_utils::BlockingSpawner::new(1)).await.unwrap();
+        (t.as_bytes().unwrap().to_vec(), data)
+    }
+
+    async fn until(what: &str, h: &Arc<ManagedTorrent>, ok: impl Fn(&Arc<ManagedTorrent>) -> bool) {
+        for _ in 0..600 {
+            if ok(h) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{what}: still {:?} after 30 s", state_name(h));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn full_disk_stops_one_torrent_and_resume_finishes_it() {
+        let root = std::env::temp_dir().join(format!("luna-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (big, big_data) = seed_file(&root.join("seed"), "big.bin", 3_000_000).await;
+        let (small, small_data) = seed_file(&root.join("seed"), "small.bin", 200_000).await;
+        let seeder = loopback_session(&root, 0, &test_factory()).await;
+        for t in [&big, &small] {
+            let h = add_from(&seeder, t, &root.join("seed"), None).await;
+            until("seeder", &h, |h| state_name(h).0 == "seeding").await;
+        }
+        let sf = test_factory();
+        sf.writes_left.store(40, Ordering::Release); // 40 blocks of 16 KB: the disk is full in the middle of the big file
+        let leecher = loopback_session(&root, 0, &sf).await;
+        let dest = root.join("down");
+        let h = add_from(&leecher, &big, &dest, seeder.listen_addr()).await;
+        until("full disk", &h, |h| state_name(h).0 == "error").await;
+        assert_eq!(state_name(&h).1, "The disk is full. Free some space, then press Resume.");
+
+        sf.writes_left.store(i64::MAX, Ordering::Release);
+        let other = add_from(&leecher, &small, &dest, seeder.listen_addr()).await;
+        until("the other torrent", &other, |h| state_name(h).0 == "seeding").await;
+        assert_eq!(state_name(&h).0, "error");
+        leecher.unpause(&h).await.unwrap();
+        until("resume", &h, |h| state_name(h).0 == "seeding").await;
+        assert!(std::fs::read(dest.join("big.bin")).unwrap() == big_data);
+        assert!(std::fs::read(dest.join("small.bin")).unwrap() == small_data);
+        leecher.stop().await;
+        seeder.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn no_room_for_the_whole_file_fails_the_first_write() {
+        let root = std::env::temp_dir().join(format!("luna-noroom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let sf = test_factory();
+        let session = loopback_session(&root, 0, &sf).await;
+        let h = add_from(&session, &bencode_singlefile_torrent("disc.iso"), &root, None).await;
+        until("checked", &h, |h| state_name(h).0 == "downloading").await;
+        sf.release_write_handles(h.id(), &root); // from here the file is opened without the sparse flag, as on an exFAT drive
+        let inner = sf.registry.lock().unwrap().get(&h.id()).unwrap().upgrade().unwrap();
+        let storage = SharedFsStorage { id: h.id(), inner, registry: sf.registry.clone(), writes_left: sf.writes_left.clone() };
+        std::fs::remove_file(root.join("disc.iso")).unwrap(); // the old file is sparse
+        assert!(storage.ensure_file_length(0, 8 << 40).is_err()); // Windows refuses 8 TB at once and writes nothing
+        let e = storage.pwrite_all(0, 0, b"x").unwrap_err();
+        assert!(disk_full(&format!("{e:?}")));
+        session.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_download_without_peers_searches_again() {
+        let root = std::env::temp_dir().join(format!("luna-alone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (torrent, data) = seed_file(&root.join("seed"), "a.bin", 3_000_000).await;
+        let seeder = loopback_session(&root, 0, &test_factory()).await;
+        let addr = seeder.listen_addr().unwrap();
+        let h = add_from(&seeder, &torrent, &root.join("seed"), None).await;
+        until("seeder", &h, |h| state_name(h).0 == "seeding").await;
+        drop(h);
+        let leecher = loopback_session(&root, 0, &test_factory()).await;
+        leecher.ratelimits.set_download_bps(NonZeroU32::new(500_000));
+        let dest = root.join("down");
+        let h = add_from(&leecher, &torrent, &dest, Some(addr)).await;
+        let peers = |h: &Arc<ManagedTorrent>| h.stats().live.map_or(0, |l| l.snapshot.peer_stats.live);
+        until("some data", &h, |h| h.stats().progress_bytes > 200_000).await;
+        let mut alone = HashMap::new();
+        search_again(&leecher, &mut alone, Duration::ZERO).await;
+        assert!(alone.is_empty() && peers(&h) > 0); // a download with peers is left alone
+
+        seeder.stop().await;
+        drop(seeder);
+        until("peer lost", &h, |h| peers(h) == 0).await;
+        assert_eq!(state_name(&h).0, "downloading");
+        let have = h.stats().progress_bytes;
+        let seeder = loopback_session(&root, addr.port(), &test_factory()).await;
+        let s = add_from(&seeder, &torrent, &root.join("seed"), None).await;
+        until("seeder again", &s, |h| state_name(h).0 == "seeding").await;
+        leecher.ratelimits.set_download_bps(None);
+        search_again(&leecher, &mut alone, SEARCH_AGAIN).await;
+        assert_eq!(alone.len(), 1); // seen, and not yet due
+        let back = Instant::now();
+        search_again(&leecher, &mut alone, Duration::ZERO).await;
+        assert!(h.stats().progress_bytes >= have);
+        until("finished", &h, |h| state_name(h).0 == "seeding").await;
+        assert!(back.elapsed() < Duration::from_secs(8), "librqbit alone waits at least 10 s: {:?}", back.elapsed());
+        assert!(std::fs::read(dest.join("a.bin")).unwrap() == data);
+        leecher.stop().await;
+        seeder.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn sanitize_folder_handles_invalid_and_reserved() {
         assert_eq!(sanitize_folder_name("a<b>c:d/e\\f|g?h*i"), Some("a_b_c_d_e_f_g_h_i".into()));
@@ -884,7 +1123,7 @@ mod tests {
         std::fs::write(&t2_path, bencode_multifile_torrent("AppTwo")).unwrap();
         std::fs::write(&t3_path, bencode_multifile_torrent("AppThree")).unwrap();
 
-        let sf = SharedFsStorageFactory::default();
+        let sf = test_factory();
         let opts = SessionOptions {
             dht: None,
             disable_trackers: true,
@@ -970,7 +1209,7 @@ mod tests {
         let torrent_path = root.join("disc.torrent");
         std::fs::write(&torrent_path, bencode_singlefile_torrent("disc.iso")).unwrap();
 
-        let sf = SharedFsStorageFactory::default();
+        let sf = test_factory();
         let opts = SessionOptions {
             dht: None,
             disable_trackers: true,
@@ -994,6 +1233,7 @@ mod tests {
                 id,
                 inner,
                 registry: sf.registry.clone(),
+                writes_left: sf.writes_left.clone(),
             }
         };
 
@@ -1012,6 +1252,60 @@ mod tests {
         external.read_exact(&mut ext_buf).unwrap();
         assert_eq!(&ext_buf, b"ISO9660!");
         drop(external);
+
+        session.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn write_after_take_and_resume_after_release() {
+        let root = std::env::temp_dir().join(format!("luna-take-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let torrent_path = root.join("disc.torrent");
+        std::fs::write(&torrent_path, bencode_singlefile_torrent("disc.iso")).unwrap();
+
+        let sf = test_factory();
+        let opts = SessionOptions {
+            dht: None,
+            disable_trackers: true,
+            listen: None,
+            persistence: None,
+            default_storage_factory: Some(sf.clone().boxed()),
+            ..Default::default()
+        };
+        let session = Session::new_with_opts(root.clone(), opts).await.unwrap();
+        let probed: Arc<Mutex<HashMap<String, Probed>>> = Arc::new(Mutex::new(HashMap::new()));
+        let r = handle(&session, &root, &probed, &sf, &json!({
+            "op": "add", "source": torrent_path, "dest": root, "paused": true, "subfolder": false
+        })).await.unwrap();
+        let id = r["item"]["id"].as_u64().unwrap() as usize;
+
+        let storage = {
+            let reg = sf.registry.lock().unwrap();
+            let inner = reg.get(&id).unwrap().upgrade().unwrap();
+            SharedFsStorage {
+                id,
+                inner,
+                registry: sf.registry.clone(),
+                writes_left: sf.writes_left.clone(),
+            }
+        };
+
+        // Simulates Initializing -> Paused -> Live transition without prior release_write_handles.
+        let taken = storage.take().unwrap();
+        taken.pwrite_all(0, 0, b"ISO9660!").unwrap();
+
+        sf.release_write_handles(id, &root);
+        let mut buf = [0u8; 8];
+        taken.pread_exact(0, 0, &mut buf).unwrap();
+        assert_eq!(&buf, b"ISO9660!");
+
+        // Simulates resuming after write handles were released.
+        taken.pwrite_all(0, 0, b"UPDATED!").unwrap();
+        taken.pread_exact(0, 0, &mut buf).unwrap();
+        assert_eq!(&buf, b"UPDATED!");
 
         session.stop().await;
         let _ = std::fs::remove_dir_all(&root);

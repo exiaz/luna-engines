@@ -111,10 +111,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Push-Location source
           cargo test --release
+          if ($LASTEXITCODE -ne 0) { throw 'luna-mornye tests failed. Nothing is published.' }
           cargo build --release
           Pop-Location
 
           Push-Location source/torrent
+          cargo test --release
+          if ($LASTEXITCODE -ne 0) { throw 'luna-torrent tests failed. Nothing is published.' }
           cargo build --release
           Pop-Location
 
