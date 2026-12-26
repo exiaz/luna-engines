@@ -72,13 +72,17 @@ fn disk_full(error: &str) -> bool {
     error.contains("(os error 112)") || error.contains("(os error 39)")
 }
 
+struct FsState {
+    fs: FilesystemStorage,
+    taken: bool,
+}
+
 struct SharedFsInner {
-    fs: Mutex<FilesystemStorage>,
+    fs: Mutex<FsState>,
     rel_paths: RwLock<Vec<Option<PathBuf>>>,
     output_folder: RwLock<Option<PathBuf>>,
     read_slots: RwLock<Vec<RwLock<Option<File>>>>,
     write_slots: RwLock<Vec<RwLock<Option<File>>>>,
-    fs_taken: AtomicBool,
     has_write: AtomicBool,
     // The disk had no room for the full length of a file. librqbit only logs that and downloads until the disk is full.
     no_room: AtomicBool,
@@ -97,12 +101,16 @@ impl SharedFsInner {
         if !self.has_write.load(Ordering::Acquire) {
             return;
         }
-        if !self.fs_taken.swap(true, Ordering::AcqRel) {
-            let _ = self.fs.lock().unwrap().take();
+        {
+            let mut st = self.fs.lock().unwrap();
+            if !st.taken {
+                st.taken = true;
+                let _ = st.fs.take();
+            }
         }
-        let wslots = self.write_slots.read().unwrap();
-        for slot in wslots.iter() {
-            *slot.write().unwrap() = None;
+        let mut wslots = self.write_slots.write().unwrap();
+        for slot in wslots.iter_mut() {
+            *slot.get_mut().unwrap() = None;
         }
         self.has_write.store(false, Ordering::Release);
     }
@@ -184,12 +192,11 @@ impl StorageFactory for SharedFsStorageFactory {
     ) -> anyhow::Result<SharedFsStorage> {
         let fs = FilesystemStorageFactory::default().create(shared, metadata)?;
         let inner = Arc::new(SharedFsInner {
-            fs: Mutex::new(fs),
+            fs: Mutex::new(FsState { fs, taken: false }),
             rel_paths: RwLock::new(Vec::new()),
             output_folder: RwLock::new(None),
             read_slots: RwLock::new(Vec::new()),
             write_slots: RwLock::new(Vec::new()),
-            fs_taken: AtomicBool::new(false),
             has_write: AtomicBool::new(true),
             no_room: AtomicBool::new(false),
         });
@@ -222,7 +229,6 @@ impl TorrentStorage for SharedFsStorage {
         shared: &ManagedTorrentShared,
         metadata: &TorrentMetadata,
     ) -> anyhow::Result<()> {
-        self.inner.fs.lock().unwrap().init(shared, metadata)?;
         let n = metadata.file_infos.len();
         let mut rels = Vec::with_capacity(n);
         let mut rslots = Vec::with_capacity(n);
@@ -239,14 +245,20 @@ impl TorrentStorage for SharedFsStorage {
         *self.inner.rel_paths.write().unwrap() = rels;
         *self.inner.read_slots.write().unwrap() = rslots;
         *self.inner.write_slots.write().unwrap() = wslots;
-        self.inner.fs_taken.store(false, Ordering::Release);
+        self.inner.no_room.store(false, Ordering::Release);
+        let mut st = self.inner.fs.lock().unwrap();
+        st.fs.init(shared, metadata)?;
+        st.taken = false;
         self.inner.has_write.store(true, Ordering::Release);
         Ok(())
     }
 
     fn pread_exact(&self, file_id: usize, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
-        if !self.inner.fs_taken.load(Ordering::Acquire) {
-            return self.inner.fs.lock().unwrap().pread_exact(file_id, offset, buf);
+        {
+            let st = self.inner.fs.lock().unwrap();
+            if !st.taken {
+                return st.fs.pread_exact(file_id, offset, buf);
+            }
         }
         if let Some(f) = self
             .inner
@@ -286,9 +298,12 @@ impl TorrentStorage for SharedFsStorage {
         if self.inner.no_room.load(Ordering::Acquire) {
             return Err(std::io::Error::from_raw_os_error(112).into());
         }
-        if !self.inner.fs_taken.load(Ordering::Acquire) {
-            self.inner.has_write.store(true, Ordering::Release);
-            return self.inner.fs.lock().unwrap().pwrite_all(file_id, offset, buf);
+        {
+            let st = self.inner.fs.lock().unwrap();
+            if !st.taken {
+                self.inner.has_write.store(true, Ordering::Release);
+                return st.fs.pwrite_all(file_id, offset, buf);
+            }
         }
         if let Some(slot) = self.inner.read_slots.read().unwrap().get(file_id) {
             *slot.write().unwrap() = None;
@@ -315,6 +330,7 @@ impl TorrentStorage for SharedFsStorage {
                 .open(&path)
                 .with_context(|| format!("error opening {path:?} for write"))?;
             *g = Some(f);
+            // Set while holding wslots.read() so release_write_handles cannot clear slots and miss this handle.
             self.inner.has_write.store(true, Ordering::Release);
         }
         pwrite_file(g.as_ref().unwrap(), offset, buf)
@@ -327,10 +343,12 @@ impl TorrentStorage for SharedFsStorage {
         if let Some(slot) = self.inner.write_slots.read().unwrap().get(file_id) {
             *slot.write().unwrap() = None;
         }
-        if !self.inner.fs_taken.swap(true, Ordering::AcqRel) {
-            let _ = self.inner.fs.lock().unwrap().take();
+        let mut st = self.inner.fs.lock().unwrap();
+        if !st.taken {
+            st.taken = true;
+            let _ = st.fs.take();
         }
-        self.inner.fs.lock().unwrap().remove_file(file_id, filename)
+        st.fs.remove_file(file_id, filename)
     }
 
     fn remove_directory_if_empty(&self, path: &Path) -> anyhow::Result<()> {
@@ -338,6 +356,7 @@ impl TorrentStorage for SharedFsStorage {
             .fs
             .lock()
             .unwrap()
+            .fs
             .remove_directory_if_empty(path)
     }
 
@@ -363,13 +382,11 @@ impl TorrentStorage for SharedFsStorage {
 
 impl SharedFsStorage {
     fn set_file_length(&self, file_id: usize, length: u64) -> anyhow::Result<()> {
-        if !self.inner.fs_taken.load(Ordering::Acquire) {
-            return self
-                .inner
-                .fs
-                .lock()
-                .unwrap()
-                .ensure_file_length(file_id, length);
+        {
+            let st = self.inner.fs.lock().unwrap();
+            if !st.taken {
+                return st.fs.ensure_file_length(file_id, length);
+            }
         }
         let path = self.inner.full_path(file_id)?;
         if std::fs::metadata(&path).map(|m| m.len() == length).unwrap_or(false) {
@@ -377,7 +394,7 @@ impl SharedFsStorage {
         }
         let wslots = self.inner.write_slots.read().unwrap();
         let slot = wslots.get(file_id).context("no such file")?;
-        let g = slot.write().unwrap();
+        let g = slot.read().unwrap();
         if let Some(f) = g.as_ref() {
             f.set_len(length)?;
         } else {
@@ -396,8 +413,7 @@ impl SharedFsStorage {
     }
 }
 
-fn state_name(h: &Arc<ManagedTorrent>) -> (&'static str, Value) {
-    let st = h.stats();
+fn state_name_from_stats(h: &Arc<ManagedTorrent>, st: &librqbit::TorrentStats) -> (&'static str, Value) {
     let name = match st.state {
         TorrentStatsState::Initializing { paused: true } => "paused",
         TorrentStatsState::Initializing { .. } => "checking",
@@ -407,24 +423,36 @@ fn state_name(h: &Arc<ManagedTorrent>) -> (&'static str, Value) {
         TorrentStatsState::Live if h.metadata.load().is_none() => "metadata",
         TorrentStatsState::Live => "downloading",
     };
-    let error = st.error.map(|e| {
-        if disk_full(&e) { "The disk is full. Free some space, then press Resume.".to_string() } else { e }
+    let error = st.error.as_deref().map(|e| {
+        if disk_full(e) { "The disk is full. Free some space, then press Resume.".to_string() } else { e.to_string() }
     });
     (name, error.map(Value::from).unwrap_or(Value::Null))
 }
 
-// librqbit tries a lost peer again after about 10 s, 1 min, 6 min, 36 min and then every 1 to 2 hours. After a long outage a download would
-// sit at speed 0 for that time, so one that has no peer for this long starts its search afresh (trackers, DHT, all known addresses).
-const SEARCH_AGAIN: Duration = Duration::from_secs(300);
+#[cfg(test)]
+fn state_name(h: &Arc<ManagedTorrent>) -> (&'static str, Value) {
+    let st = h.stats();
+    state_name_from_stats(h, &st)
+}
 
-async fn search_again(session: &Arc<Session>, alone: &mut HashMap<usize, Instant>, wait: Duration) {
-    let lonely: Vec<_> = session.with_torrents(|it| {
-        it.filter(|(_, h)| {
-            state_name(h).0 == "downloading" && h.stats().live.is_some_and(|l| l.snapshot.peer_stats.live == 0)
-        })
-        .map(|(id, h)| (id, h.clone()))
-        .collect()
-    });
+#[derive(Default)]
+struct ControlState {
+    // Serializes user pause/resume/remove against background restart_lonely and pending resumes.
+    lock: tokio::sync::Mutex<()>,
+    // Torrents where Resume was pressed during Initializing (librqbit drops that request if check_running is true).
+    want_resume: Mutex<HashSet<usize>>,
+}
+
+fn is_lonely_downloading(h: &Arc<ManagedTorrent>, st: &librqbit::TorrentStats) -> bool {
+    state_name_from_stats(h, st).0 == "downloading" && st.live.as_ref().is_some_and(|l| l.snapshot.peer_stats.live == 0)
+}
+
+fn collect_due_searches(
+    entries: &[(usize, Arc<ManagedTorrent>, librqbit::TorrentStats)],
+    alone: &mut HashMap<usize, Instant>,
+    wait: Duration,
+) -> Vec<Arc<ManagedTorrent>> {
+    let lonely: Vec<_> = entries.iter().filter(|(_, h, st)| is_lonely_downloading(h, st)).map(|(id, h, _)| (*id, h.clone())).collect();
     alone.retain(|id, _| lonely.iter().any(|(i, _)| i == id));
     let mut due = Vec::new();
     for (id, h) in lonely {
@@ -434,17 +462,50 @@ async fn search_again(session: &Arc<Session>, alone: &mut HashMap<usize, Instant
             due.push(h);
         }
     }
+    due
+}
+
+async fn restart_lonely(session: &Arc<Session>, ctl: &ControlState, due: Vec<Arc<ManagedTorrent>>) {
     for h in due {
-        // A torrent that the user paused just now refuses the pause, so it is not started again.
+        let _g = ctl.lock.lock().await;
+        // Re-check under the control lock so we never override a pause/remove or disturb a torrent that recovered.
+        let st = h.stats();
+        if !is_lonely_downloading(&h, &st) {
+            continue;
+        }
         if session.pause(&h).await.is_ok() {
             let _ = session.unpause(&h).await;
         }
     }
 }
 
-fn item(id: usize, h: &Arc<ManagedTorrent>) -> Value {
-    let st = h.stats();
-    let (state, error) = state_name(h);
+async fn resume_pending(session: &Arc<Session>, ctl: &ControlState, pending: Vec<(usize, Arc<ManagedTorrent>)>) {
+    for (id, h) in pending {
+        let _g = ctl.lock.lock().await;
+        if !matches!(h.stats().state, TorrentStatsState::Paused) {
+            ctl.want_resume.lock().unwrap().remove(&id);
+            continue;
+        }
+        if ctl.want_resume.lock().unwrap().remove(&id) {
+            let _ = session.unpause(&h).await;
+        }
+    }
+}
+
+// librqbit tries a lost peer again after about 10 s, 1 min, 6 min, 36 min and then every 1 to 2 hours. After a long outage a download would
+// sit at speed 0 for that time, so one that has no peer for this long starts its search afresh (trackers, DHT, all known addresses).
+const SEARCH_AGAIN: Duration = Duration::from_secs(300);
+
+#[cfg(test)]
+async fn search_again(session: &Arc<Session>, alone: &mut HashMap<usize, Instant>, wait: Duration) {
+    let entries: Vec<_> = session.with_torrents(|it| it.map(|(id, h)| (id, h.clone(), h.stats())).collect());
+    let due = collect_due_searches(&entries, alone, wait);
+    let ctl = ControlState::default();
+    restart_lonely(session, &ctl, due).await;
+}
+
+fn item_from_stats(id: usize, h: &Arc<ManagedTorrent>, st: &librqbit::TorrentStats) -> Value {
+    let (state, error) = state_name_from_stats(h, st);
     let (down, up, peers, eta) = match &st.live {
         Some(l) => (
             (l.download_speed.mbps * 1_048_576.0) as u64,
@@ -460,6 +521,11 @@ fn item(id: usize, h: &Arc<ManagedTorrent>) -> Value {
         "uploaded": st.uploaded_bytes, "down_bps": down, "up_bps": up, "peers": peers, "eta": eta,
         "output_folder": h.output_folder().to_string_lossy(),
     })
+}
+
+fn item(id: usize, h: &Arc<ManagedTorrent>) -> Value {
+    let st = h.stats();
+    item_from_stats(id, h, &st)
 }
 
 fn limit(v: &Value) -> Option<NonZeroU32> {
@@ -553,19 +619,63 @@ fn torrent_subfolder<B: AsRef<[u8]>>(
         .unwrap_or_else(|| hash.chars().take(12).collect())
 }
 
-fn magnet_info(src: &str) -> (Option<String>, Option<String>) {
-    if !src.starts_with("magnet:") {
-        return (None, None);
+fn normalize_magnet(src: &str) -> Option<String> {
+    if !src.get(..7)?.eq_ignore_ascii_case("magnet:") {
+        return None;
     }
-    match Magnet::parse(src) {
+    let rest = src.get(7..)?;
+    let Some(query) = rest.strip_prefix('?') else {
+        return Some(format!("magnet:{rest}"));
+    };
+    let parts: Vec<String> = query
+        .split('&')
+        .map(|part| {
+            let Some((k, v)) = part.split_once('=') else {
+                return part.to_string();
+            };
+            if k.eq_ignore_ascii_case("xt") {
+                if let Some(h) = v
+                    .get(..9)
+                    .filter(|p| p.eq_ignore_ascii_case("urn:btih:"))
+                    .and_then(|_| v.get(9..))
+                {
+                    let h = if h.len() == 32 { h.to_ascii_uppercase() } else { h.to_string() };
+                    return format!("xt=urn:btih:{h}");
+                }
+                return format!("xt={v}");
+            }
+            part.to_string()
+        })
+        .collect();
+    Some(format!("magnet:?{}", parts.join("&")))
+}
+
+fn parse_file_ids(v: &Value) -> Result<Vec<usize>, String> {
+    let arr = v.as_array().ok_or("select at least one file")?;
+    let mut ids = Vec::with_capacity(arr.len());
+    for item in arr {
+        let n = item.as_u64().ok_or("invalid file index")?;
+        ids.push(n as usize);
+    }
+    if ids.is_empty() {
+        return Err("select at least one file".into());
+    }
+    Ok(ids)
+}
+
+fn magnet_info(src: &str) -> (Option<String>, Option<String>) {
+    let Some(norm) = normalize_magnet(src) else {
+        return (None, None);
+    };
+    match Magnet::parse(&norm) {
         Ok(m) => (m.as_id20().map(|h| h.as_string()), m.name),
         Err(_) => (None, None),
     }
 }
 
-fn build_add<'a>(src: &'a str) -> Result<AddTorrent<'a>, String> {
-    if src.starts_with("magnet:") {
-        Ok(AddTorrent::from_url(src))
+fn build_add(src: &str) -> Result<AddTorrent<'static>, String> {
+    if let Some(norm) = normalize_magnet(src) {
+        Ok(AddTorrent::from_url(norm))
     } else {
         let bytes = std::fs::read(src).map_err(|e| format!("cannot read the .torrent file: {e}"))?;
         Ok(AddTorrent::from_bytes(bytes))
@@ -577,6 +687,7 @@ async fn handle(
     default_dest: &Path,
     probed: &Arc<Mutex<HashMap<String, Probed>>>,
     storage: &SharedFsStorageFactory,
+    ctl: &ControlState,
     req: &Value,
 ) -> Result<Value, String> {
     let op = req["op"].as_str().unwrap_or("");
@@ -585,16 +696,16 @@ async fn handle(
         "probe" => {
             let src = req["source"].as_str().ok_or("source is missing")?;
             let (mag_hash, mag_name) = magnet_info(src);
-            if let Some(ref mh) = mag_hash {
-                if let Some((_, h)) = find(session, mh) {
-                    return Ok(json!({
-                        "already": true,
-                        "hash": mh,
-                        "name": h.name().unwrap_or_default(),
-                        "subfolder": "",
-                        "files": []
-                    }));
-                }
+            if let Some(ref mh) = mag_hash
+                && let Some((_, h)) = find(session, mh)
+            {
+                return Ok(json!({
+                    "already": true,
+                    "hash": mh,
+                    "name": h.name().unwrap_or_default(),
+                    "subfolder": "",
+                    "files": []
+                }));
             }
             let add = build_add(src)?;
             let probe = AddTorrentOptions {
@@ -628,8 +739,10 @@ async fn handle(
                         .collect();
                     if !already {
                         let mut map = probed.lock().unwrap();
-                        if map.len() >= 32 {
-                            map.clear();
+                        if map.len() >= 32
+                            && let Some(old) = map.keys().next().cloned()
+                        {
+                            map.remove(&old);
                         }
                         map.insert(
                             hash.to_lowercase(),
@@ -659,9 +772,11 @@ async fn handle(
         }
         "add" => {
             let src = req["source"].as_str().ok_or("source is missing")?;
-            let only: Option<Vec<usize>> = req["files"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_u64().map(|n| n as usize)).collect());
+            let only: Option<Vec<usize>> = if !req["files"].is_null() {
+                Some(parse_file_ids(&req["files"])?)
+            } else {
+                None
+            };
             let paused = req["paused"].as_bool().unwrap_or(false);
             let subfolder = req["subfolder"].as_bool().unwrap_or(true);
             let base_dest = req["dest"]
@@ -670,11 +785,17 @@ async fn handle(
                 .map(PathBuf::from)
                 .unwrap_or_else(|| default_dest.to_path_buf());
             let (mag_hash, mag_name) = magnet_info(src);
-            let lookup_hash = req["hash"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_lowercase())
-                .or_else(|| mag_hash.map(|h| h.to_lowercase()));
+            if let Some(ref mh) = mag_hash
+                && let Some((id, h)) = find(session, mh)
+            {
+                probed.lock().unwrap().remove(&mh.to_lowercase());
+                return Ok(json!({"added": false, "item": item(id, &h)}));
+            }
+            // Prefer the magnet's own info hash so a stale/mismatched req["hash"] cannot reuse another torrent's probe.
+            let lookup_hash = mag_hash
+                .as_deref()
+                .or_else(|| req["hash"].as_str().filter(|s| !s.is_empty()))
+                .map(str::to_lowercase);
             let cached = lookup_hash.and_then(|h| probed.lock().unwrap().remove(&h));
             let resp = if let Some(p) = cached {
                 let target = if subfolder { base_dest.join(&p.subfolder) } else { base_dest };
@@ -755,31 +876,38 @@ async fn handle(
             Ok(json!({"files": files.unwrap_or_default()}))
         }
         "pause" => {
+            let _g = ctl.lock.lock().await;
             let (id, h) = find(session, hash).ok_or("unknown torrent")?;
+            ctl.want_resume.lock().unwrap().remove(&id);
             session.pause(&h).await.map_err(|e| e.to_string())?;
             storage.release_write_handles(id, h.output_folder());
             Ok(Value::Null)
         }
         "resume" => {
-            let (_, h) = find(session, hash).ok_or("unknown torrent")?;
-            session.unpause(&h).await.map_err(|e| e.to_string())?;
+            let _g = ctl.lock.lock().await;
+            let (id, h) = find(session, hash).ok_or("unknown torrent")?;
+            let initializing = matches!(h.stats().state, TorrentStatsState::Initializing { .. });
+            if initializing {
+                ctl.want_resume.lock().unwrap().insert(id);
+            }
+            let res = session.unpause(&h).await.map_err(|e| e.to_string());
+            if res.is_err() {
+                ctl.want_resume.lock().unwrap().remove(&id);
+            }
+            res?;
             Ok(Value::Null)
         }
         "remove" => {
+            let _g = ctl.lock.lock().await;
             let (id, _) = find(session, hash).ok_or("unknown torrent")?;
+            ctl.want_resume.lock().unwrap().remove(&id);
             let files = req["delete_files"].as_bool().unwrap_or(false);
             session.delete(TorrentIdOrHash::Id(id), files).await.map_err(|e| e.to_string())?;
             Ok(Value::Null)
         }
         "select" => {
             let (_, h) = find(session, hash).ok_or("unknown torrent")?;
-            let only: HashSet<usize> = req["files"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_u64().map(|n| n as usize)).collect())
-                .unwrap_or_default();
-            if only.is_empty() {
-                return Err("select at least one file".into());
-            }
+            let only: HashSet<usize> = parse_file_ids(&req["files"])?.into_iter().collect();
             session.update_only_files(&h, &only).await.map_err(|e| e.to_string())?;
             Ok(Value::Null)
         }
@@ -816,6 +944,12 @@ async fn main() {
         Ok(Some(l)) => serde_json::from_str(&l).unwrap_or(Value::Null),
         _ => return,
     };
+    if first["op"].as_str() != Some("init") {
+        send(json!({"kind": "fatal", "data": "expected init"}));
+        drop(tx);
+        let _ = out.await;
+        return;
+    }
     let state_dir = PathBuf::from(first["state_dir"].as_str().unwrap_or("."));
     let dest = PathBuf::from(first["dest"].as_str().unwrap_or("."));
     let default_dest = Arc::new(dest.clone());
@@ -854,8 +988,10 @@ async fn main() {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut last = String::new();
     let mut alone = HashMap::new();
+    let mut search_task: Option<tokio::task::JoinHandle<()>> = None;
     let tasks: Arc<Mutex<HashMap<u64, tokio::task::AbortHandle>>> = Arc::new(Mutex::new(HashMap::new()));
     let probed: Arc<Mutex<HashMap<String, Probed>>> = Arc::new(Mutex::new(HashMap::new()));
+    let control = Arc::new(ControlState::default());
     loop {
         tokio::select! {
             line = lines.next_line() => {
@@ -869,45 +1005,74 @@ async fn main() {
                 if req["op"] == "cancel" {
                     // Aborts a request that is still waiting (for example an add that looks for metadata).
                     let target = req["target"].as_u64().unwrap_or(0);
-                    if let Some(a) = tasks.lock().unwrap().remove(&target) {
+                    let aborted = if target != 0 { tasks.lock().unwrap().remove(&target) } else { None };
+                    if let Some(a) = aborted {
                         a.abort();
                         send(json!({"kind": "error", "id": target, "data": "cancelled"}));
                     }
                     continue;
                 }
                 // Each request runs on its own task, so a slow add never blocks the others.
-                let (s, dd, pr, sf, t2, tk) = (session.clone(), default_dest.clone(), probed.clone(), storage_factory.clone(), tx.clone(), tasks.clone());
+                let (s, dd, pr, sf, ct, t2, tk) = (session.clone(), default_dest.clone(), probed.clone(), storage_factory.clone(), control.clone(), tx.clone(), tasks.clone());
+                let mut map = tasks.lock().unwrap();
                 let jh = tokio::spawn(async move {
-                    let r = handle(&s, &dd, &pr, &sf, &req).await;
-                    tk.lock().unwrap().remove(&id);
-                    let v = match r {
-                        Ok(d) => json!({"kind": "result", "id": id, "data": d}),
-                        Err(e) => json!({"kind": "error", "id": id, "data": e}),
-                    };
-                    let _ = t2.send(v.to_string());
+                    let r = handle(&s, &dd, &pr, &sf, &ct, &req).await;
+                    let send_reply = if id != 0 { tk.lock().unwrap().remove(&id).is_some() } else { true };
+                    if send_reply {
+                        let v = match r {
+                            Ok(d) => json!({"kind": "result", "id": id, "data": d}),
+                            Err(e) => json!({"kind": "error", "id": id, "data": e}),
+                        };
+                        let _ = t2.send(v.to_string());
+                    }
                 });
-                tasks.lock().unwrap().insert(id, jh.abort_handle());
+                if id != 0 {
+                    map.insert(id, jh.abort_handle());
+                }
+                drop(map);
             }
             _ = tick.tick() => {
-                search_again(&session, &mut alone, SEARCH_AGAIN).await;
-                // Release write handles on completed/paused torrents and push updates only when something changed.
-                let items = session.with_torrents(|it| {
-                    it.map(|(id, h)| {
-                        let st = h.stats();
-                        if st.finished || matches!(state_name(h).0, "paused" | "seeding") {
-                            storage_factory.release_write_handles(id, h.output_folder());
+                let entries: Vec<_> = session.with_torrents(|it| it.map(|(id, h)| (id, h.clone(), h.stats())).collect());
+                let mut to_resume = Vec::new();
+                let mut items = Vec::with_capacity(entries.len());
+                for (id, h, st) in &entries {
+                    // Skip Initializing so an initial check keeps sparse allocation before ensure_file_length runs.
+                    if matches!(st.state, TorrentStatsState::Paused | TorrentStatsState::Error)
+                        || (matches!(st.state, TorrentStatsState::Live) && st.finished)
+                    {
+                        storage_factory.release_write_handles(*id, h.output_folder());
+                    }
+                    if matches!(st.state, TorrentStatsState::Paused) {
+                        if control.want_resume.lock().unwrap().contains(id) {
+                            to_resume.push((*id, h.clone()));
                         }
-                        item(id, h)
-                    })
-                    .collect::<Vec<_>>()
-                });
-                let s = Value::from(items).to_string();
+                    } else if !matches!(st.state, TorrentStatsState::Initializing { .. }) {
+                        control.want_resume.lock().unwrap().remove(id);
+                    }
+                    items.push(item_from_stats(*id, h, st));
+                }
+                let task_idle = search_task.as_ref().is_none_or(|t| t.is_finished());
+                if task_idle {
+                    let due = collect_due_searches(&entries, &mut alone, SEARCH_AGAIN);
+                    if !due.is_empty() || !to_resume.is_empty() {
+                        let (s, ct) = (session.clone(), control.clone());
+                        search_task = Some(tokio::spawn(async move {
+                            resume_pending(&s, &ct, to_resume).await;
+                            restart_lonely(&s, &ct, due).await;
+                        }));
+                    }
+                }
+                let items_val = Value::from(items);
+                let s = items_val.to_string();
                 if s != last {
-                    send(json!({"kind": "torrents", "data": serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)}));
+                    send(json!({"kind": "torrents", "data": items_val}));
                     last = s;
                 }
             }
         }
+    }
+    if let Some(t) = search_task.take() {
+        let _ = t.await;
     }
     session.stop().await;
     drop(tx);
@@ -1134,8 +1299,9 @@ mod tests {
         };
         let session = Session::new_with_opts(default_dest.clone(), opts).await.unwrap();
         let probed: Arc<Mutex<HashMap<String, Probed>>> = Arc::new(Mutex::new(HashMap::new()));
+        let ctl = ControlState::default();
 
-        let p = handle(&session, &default_dest, &probed, &sf, &json!({
+        let p = handle(&session, &default_dest, &probed, &sf, &ctl, &json!({
             "op": "probe", "source": single_path
         })).await.unwrap();
         assert_eq!(p["already"], false);
@@ -1146,29 +1312,29 @@ mod tests {
         assert!(!default_dest.join("Movie.2026.mkv").exists());
 
         let single_hash = p["hash"].as_str().unwrap().to_string();
-        let rs_sub = handle(&session, &default_dest, &probed, &sf, &json!({
+        let rs_sub = handle(&session, &default_dest, &probed, &sf, &ctl, &json!({
             "op": "add", "source": single_path, "dest": default_dest, "paused": true, "subfolder": true, "hash": single_hash
         })).await.unwrap();
         assert_eq!(rs_sub["added"], true);
         assert!(default_dest.join("Movie.2026").join("Movie.2026.mkv").exists());
 
-        handle(&session, &default_dest, &probed, &sf, &json!({
+        handle(&session, &default_dest, &probed, &sf, &ctl, &json!({
             "op": "remove", "hash": single_hash, "delete_files": true
         })).await.unwrap();
 
-        let rs_flat = handle(&session, &default_dest, &probed, &sf, &json!({
+        let rs_flat = handle(&session, &default_dest, &probed, &sf, &ctl, &json!({
             "op": "add", "source": single_path, "dest": default_dest, "paused": true, "subfolder": false
         })).await.unwrap();
         assert_eq!(rs_flat["added"], true);
         assert!(default_dest.join("Movie.2026.mkv").exists());
         assert!(!default_dest.join("Movie.2026").exists());
 
-        let r1 = handle(&session, &default_dest, &probed, &sf, &json!({
+        let r1 = handle(&session, &default_dest, &probed, &sf, &ctl, &json!({
             "op": "add", "source": t1_path, "dest": default_dest, "paused": true
         })).await.unwrap();
         assert_eq!(r1["added"], true);
 
-        let r2 = handle(&session, &default_dest, &probed, &sf, &json!({
+        let r2 = handle(&session, &default_dest, &probed, &sf, &ctl, &json!({
             "op": "add", "source": t2_path, "dest": default_dest, "paused": true
         })).await.unwrap();
         assert_eq!(r2["added"], true);
@@ -1178,16 +1344,16 @@ mod tests {
         assert!(!default_dest.join("README.txt").exists());
 
         let hash1 = r1["item"]["hash"].as_str().unwrap().to_string();
-        handle(&session, &default_dest, &probed, &sf, &json!({
+        handle(&session, &default_dest, &probed, &sf, &ctl, &json!({
             "op": "remove", "hash": hash1, "delete_files": false
         })).await.unwrap();
 
-        let r1_again = handle(&session, &default_dest, &probed, &sf, &json!({
+        let r1_again = handle(&session, &default_dest, &probed, &sf, &ctl, &json!({
             "op": "add", "source": t1_path, "dest": default_dest, "paused": true
         })).await.unwrap();
         assert_eq!(r1_again["added"], true);
 
-        let r3 = handle(&session, &default_dest, &probed, &sf, &json!({
+        let r3 = handle(&session, &default_dest, &probed, &sf, &ctl, &json!({
             "op": "add", "source": t3_path, "dest": custom_dest, "paused": true
         })).await.unwrap();
         assert_eq!(r3["added"], true);
@@ -1220,7 +1386,8 @@ mod tests {
         };
         let session = Session::new_with_opts(root.clone(), opts).await.unwrap();
         let probed: Arc<Mutex<HashMap<String, Probed>>> = Arc::new(Mutex::new(HashMap::new()));
-        let r = handle(&session, &root, &probed, &sf, &json!({
+        let ctl = ControlState::default();
+        let r = handle(&session, &root, &probed, &sf, &ctl, &json!({
             "op": "add", "source": torrent_path, "dest": root, "paused": true, "subfolder": false
         })).await.unwrap();
         let id = r["item"]["id"].as_u64().unwrap() as usize;
@@ -1277,7 +1444,8 @@ mod tests {
         };
         let session = Session::new_with_opts(root.clone(), opts).await.unwrap();
         let probed: Arc<Mutex<HashMap<String, Probed>>> = Arc::new(Mutex::new(HashMap::new()));
-        let r = handle(&session, &root, &probed, &sf, &json!({
+        let ctl = ControlState::default();
+        let r = handle(&session, &root, &probed, &sf, &ctl, &json!({
             "op": "add", "source": torrent_path, "dest": root, "paused": true, "subfolder": false
         })).await.unwrap();
         let id = r["item"]["id"].as_u64().unwrap() as usize;
@@ -1306,6 +1474,157 @@ mod tests {
         taken.pwrite_all(0, 0, b"UPDATED!").unwrap();
         taken.pread_exact(0, 0, &mut buf).unwrap();
         assert_eq!(&buf, b"UPDATED!");
+
+        session.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn shared_fs_concurrent_write_and_release_has_no_race() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = std::env::temp_dir().join(format!("luna-fs-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let torrent_path = root.join("disc.torrent");
+        std::fs::write(&torrent_path, bencode_singlefile_torrent("disc.iso")).unwrap();
+
+        let sf = test_factory();
+        let session = loopback_session(&root, 0, &sf).await;
+        let probed: Arc<Mutex<HashMap<String, Probed>>> = Arc::new(Mutex::new(HashMap::new()));
+        let ctl = ControlState::default();
+        let r = handle(&session, &root, &probed, &sf, &ctl, &json!({
+            "op": "add", "source": torrent_path, "dest": root, "paused": true, "subfolder": false
+        })).await.unwrap();
+        let id = r["item"]["id"].as_u64().unwrap() as usize;
+        let inner = sf.registry.lock().unwrap().get(&id).unwrap().upgrade().unwrap();
+        let make_storage = || SharedFsStorage {
+            id,
+            inner: inner.clone(),
+            registry: sf.registry.clone(),
+            writes_left: sf.writes_left.clone(),
+        };
+
+        let s_w = make_storage();
+        let s_r = make_storage();
+        let sf_rel = sf.clone();
+        s_w.pwrite_all(0, 0, b"01234567").unwrap();
+        let writer = std::thread::spawn(move || {
+            for _ in 0..400 {
+                s_w.pwrite_all(0, 0, b"01234567").unwrap();
+            }
+        });
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0u8; 8];
+            for _ in 0..400 {
+                s_r.pread_exact(0, 0, &mut buf).unwrap();
+                assert_eq!(&buf, b"01234567");
+            }
+        });
+        let releaser_root = root.clone();
+        let releaser = std::thread::spawn(move || {
+            for _ in 0..400 {
+                sf_rel.release_write_handles(id, &releaser_root);
+            }
+        });
+        writer.join().unwrap();
+        reader.join().unwrap();
+        releaser.join().unwrap();
+
+        sf.release_write_handles(id, &root);
+        assert!(!inner.has_write.load(Ordering::Acquire));
+        assert!(inner.write_slots.read().unwrap().iter().all(|s| s.read().unwrap().is_none()));
+        let _ext = OpenOptions::new().read(true).share_mode(1).open(root.join("disc.iso")).unwrap();
+
+        session.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn magnet_case_empty_files_and_duplicate_add() {
+        let root = std::env::temp_dir().join(format!("luna-add-edge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let torrent_path = root.join("one.torrent");
+        std::fs::write(&torrent_path, bencode_singlefile_torrent("one.bin")).unwrap();
+
+        let upper_magnet = "MAGNET:?XT=URN:BTIH:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel";
+        assert_eq!(magnet_info(upper_magnet).0.as_deref(), Some("08ada5a7a6183aae1e09d831df6748d566095a10"));
+        assert!(matches!(build_add(upper_magnet).unwrap(), AddTorrent::Url(ref u) if u.starts_with("magnet:?xt=urn:btih:")));
+        let lower_base32 = "MAGNET:?XT=URN:BTIH:abcdefghijklmnopqrstuvwxyz234567&dn=Keep+Case";
+        let norm_b32 = normalize_magnet(lower_base32).unwrap();
+        assert_eq!(norm_b32, "magnet:?xt=urn:btih:ABCDEFGHIJKLMNOPQRSTUVWXYZ234567&dn=Keep+Case");
+        assert!(magnet_info(lower_base32).0.is_some());
+
+        let sf = test_factory();
+        let session = loopback_session(&root, 0, &sf).await;
+        let probed: Arc<Mutex<HashMap<String, Probed>>> = Arc::new(Mutex::new(HashMap::new()));
+        let ctl = ControlState::default();
+
+        let empty = handle(&session, &root, &probed, &sf, &ctl, &json!({
+            "op": "add", "source": torrent_path, "dest": root, "paused": true, "files": []
+        })).await.unwrap_err();
+        assert_eq!(empty, "select at least one file");
+        let bad_file = handle(&session, &root, &probed, &sf, &ctl, &json!({
+            "op": "add", "source": torrent_path, "dest": root, "paused": true, "files": [0, "bad"]
+        })).await.unwrap_err();
+        assert_eq!(bad_file, "invalid file index");
+        let not_arr = handle(&session, &root, &probed, &sf, &ctl, &json!({
+            "op": "add", "source": torrent_path, "dest": root, "paused": true, "files": "bad"
+        })).await.unwrap_err();
+        assert_eq!(not_arr, "select at least one file");
+
+        let added = handle(&session, &root, &probed, &sf, &ctl, &json!({
+            "op": "add", "source": torrent_path, "dest": root, "paused": true, "subfolder": false
+        })).await.unwrap();
+        let h = added["item"]["hash"].as_str().unwrap().to_string();
+        let bad_sel = handle(&session, &root, &probed, &sf, &ctl, &json!({
+            "op": "select", "hash": h, "files": [-1]
+        })).await.unwrap_err();
+        assert_eq!(bad_sel, "invalid file index");
+        let dup = handle(&session, &root, &probed, &sf, &ctl, &json!({
+            "op": "add", "source": format!("MAGNET:?XT=URN:BTIH:{h}"), "hash": "0000000000000000000000000000000000000000", "dest": root, "subfolder": true
+        })).await.unwrap();
+        assert_eq!(dup["added"], false);
+        assert_eq!(dup["item"]["hash"], h);
+
+        session.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pending_resume_and_restart_lonely_respect_pause() {
+        let root = std::env::temp_dir().join(format!("luna-ctl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let torrent_path = root.join("one.torrent");
+        std::fs::write(&torrent_path, bencode_singlefile_torrent("one.bin")).unwrap();
+
+        let sf = test_factory();
+        let session = loopback_session(&root, 0, &sf).await;
+        let probed: Arc<Mutex<HashMap<String, Probed>>> = Arc::new(Mutex::new(HashMap::new()));
+        let ctl = ControlState::default();
+        let added = handle(&session, &root, &probed, &sf, &ctl, &json!({
+            "op": "add", "source": torrent_path, "dest": root, "paused": true, "subfolder": false
+        })).await.unwrap();
+        let id = added["item"]["id"].as_u64().unwrap() as usize;
+        let hash = added["item"]["hash"].as_str().unwrap().to_string();
+        let (_, h) = find(&session, &hash).unwrap();
+        until("paused", &h, |h| matches!(h.stats().state, TorrentStatsState::Paused)).await;
+
+        // Pending resume starts a Paused torrent.
+        ctl.want_resume.lock().unwrap().insert(id);
+        resume_pending(&session, &ctl, vec![(id, h.clone())]).await;
+        assert!(!ctl.want_resume.lock().unwrap().contains(&id));
+        until("downloading", &h, |h| state_name(h).0 == "downloading").await;
+
+        // Pausing clears a queued resume and restart_lonely leaves a paused torrent paused.
+        ctl.want_resume.lock().unwrap().insert(id);
+        handle(&session, &root, &probed, &sf, &ctl, &json!({"op": "pause", "hash": hash})).await.unwrap();
+        assert!(!ctl.want_resume.lock().unwrap().contains(&id));
+        restart_lonely(&session, &ctl, vec![h.clone()]).await;
+        assert!(matches!(h.stats().state, TorrentStatsState::Paused));
 
         session.stop().await;
         let _ = std::fs::remove_dir_all(&root);
