@@ -545,9 +545,15 @@ fn find(session: &Arc<Session>, hash: &str) -> Option<(usize, Arc<ManagedTorrent
 }
 
 struct Probed {
+    source: String,
     bytes: Vec<u8>,
     peers: Vec<SocketAddr>,
     subfolder: String,
+}
+
+fn probed_matches_source(p: &Probed, src: &str, mag_hash: Option<&str>) -> bool {
+    // Magnets are already keyed by info hash; local .torrent paths must match the probed file path.
+    mag_hash.is_some() || p.source.eq_ignore_ascii_case(src)
 }
 
 fn sanitize_folder_name(raw: &str) -> Option<String> {
@@ -747,6 +753,7 @@ async fn handle(
                         map.insert(
                             hash.to_lowercase(),
                             Probed {
+                                source: src.to_string(),
                                 bytes: lo.torrent_bytes.to_vec(),
                                 peers: lo.seen_peers,
                                 subfolder: subfolder.clone(),
@@ -796,7 +803,14 @@ async fn handle(
                 .as_deref()
                 .or_else(|| req["hash"].as_str().filter(|s| !s.is_empty()))
                 .map(str::to_lowercase);
-            let cached = lookup_hash.and_then(|h| probed.lock().unwrap().remove(&h));
+            let cached = lookup_hash.and_then(|h| {
+                let mut map = probed.lock().unwrap();
+                if map.get(&h).is_some_and(|p| probed_matches_source(p, src, mag_hash.as_deref())) {
+                    map.remove(&h)
+                } else {
+                    None
+                }
+            });
             let resp = if let Some(p) = cached {
                 let target = if subfolder { base_dest.join(&p.subfolder) } else { base_dest };
                 let opts = AddTorrentOptions {
@@ -1015,6 +1029,10 @@ async fn main() {
                 // Each request runs on its own task, so a slow add never blocks the others.
                 let (s, dd, pr, sf, ct, t2, tk) = (session.clone(), default_dest.clone(), probed.clone(), storage_factory.clone(), control.clone(), tx.clone(), tasks.clone());
                 let mut map = tasks.lock().unwrap();
+                if id != 0 && map.contains_key(&id) {
+                    send(json!({"kind": "error", "id": id, "data": "duplicate request id"}));
+                    continue;
+                }
                 let jh = tokio::spawn(async move {
                     let r = handle(&s, &dd, &pr, &sf, &ct, &req).await;
                     let send_reply = if id != 0 { tk.lock().unwrap().remove(&id).is_some() } else { true };
@@ -1588,6 +1606,22 @@ mod tests {
         })).await.unwrap();
         assert_eq!(dup["added"], false);
         assert_eq!(dup["item"]["hash"], h);
+
+        // Local .torrent with a mismatched req["hash"] must not reuse another torrent's probe cache.
+        let other_path = root.join("other.torrent");
+        std::fs::write(&other_path, bencode_singlefile_torrent("other.bin")).unwrap();
+        let probed_other = handle(&session, &root, &probed, &sf, &ctl, &json!({
+            "op": "probe", "source": other_path
+        })).await.unwrap();
+        let other_hash = probed_other["hash"].as_str().unwrap().to_lowercase();
+        let third_path = root.join("third.torrent");
+        std::fs::write(&third_path, bencode_singlefile_torrent("third.bin")).unwrap();
+        let added_third = handle(&session, &root, &probed, &sf, &ctl, &json!({
+            "op": "add", "source": third_path, "hash": other_hash, "dest": root, "paused": true, "subfolder": false
+        })).await.unwrap();
+        assert_eq!(added_third["added"], true);
+        assert_ne!(added_third["item"]["hash"].as_str().unwrap().to_lowercase(), other_hash);
+        assert!(probed.lock().unwrap().contains_key(&other_hash));
 
         session.stop().await;
         let _ = std::fs::remove_dir_all(&root);
