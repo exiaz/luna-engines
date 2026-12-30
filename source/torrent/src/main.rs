@@ -67,6 +67,30 @@ fn pwrite_file(f: &File, offset: u64, buf: &[u8]) -> anyhow::Result<()> {
     Ok(f.write_all_at(buf, offset)?)
 }
 
+// librqbit does this for its own handles. Without the flag, NTFS fills a file with zeros up to the first write: 40 GB for one small piece at the end.
+#[cfg(windows)]
+fn mark_sparse(f: &File) {
+    use std::{ffi::c_void, os::windows::io::AsRawHandle, ptr::null_mut};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn DeviceIoControl(
+            file: *mut c_void, code: u32, input: *mut c_void, input_len: u32, output: *mut c_void, output_len: u32, returned: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+    }
+    #[cfg(test)]
+    if tests::NO_SPARSE.get() {
+        return;
+    }
+    const FSCTL_SET_SPARSE: u32 = 0x000900C4;
+    let mut returned = 0;
+    // A drive without sparse files (exFAT) refuses, and the file stays a normal one.
+    unsafe { DeviceIoControl(f.as_raw_handle(), FSCTL_SET_SPARSE, null_mut(), 0, null_mut(), 0, &mut returned, null_mut()) };
+}
+
+#[cfg(not(windows))]
+fn mark_sparse(_: &File) {}
+
 // Windows: 112 ERROR_DISK_FULL, 39 ERROR_HANDLE_DISK_FULL. Works on every error text, also where librqbit gives text only.
 fn disk_full(error: &str) -> bool {
     error.contains("(os error 112)") || error.contains("(os error 39)")
@@ -329,6 +353,7 @@ impl TorrentStorage for SharedFsStorage {
                 .write(true)
                 .open(&path)
                 .with_context(|| format!("error opening {path:?} for write"))?;
+            mark_sparse(&f);
             *g = Some(f);
             // Set while holding wslots.read() so release_write_handles cannot clear slots and miss this handle.
             self.inner.has_write.store(true, Ordering::Release);
@@ -407,6 +432,7 @@ impl SharedFsStorage {
                 .write(true)
                 .open(&path)
                 .with_context(|| format!("error setting length for {path:?}"))?;
+            mark_sparse(&f);
             f.set_len(length)?;
         }
         Ok(())
@@ -1101,6 +1127,8 @@ async fn main() {
 mod tests {
     use super::*;
 
+    thread_local!(pub(super) static NO_SPARSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
     fn bencode_multifile_torrent(name: &str) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"d4:infod5:filesld6:lengthi5e4:pathl10:README.txteed6:lengthi4e4:pathl3:sub8:data.bineee");
@@ -1216,6 +1244,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // A file left out at the start shares a piece with a chosen one, so it gets a write near its end after a pause.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn files_opened_after_a_pause_are_sparse() {
+        use std::os::windows::fs::MetadataExt;
+        let root = std::env::temp_dir().join(format!("luna-sparse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let sf = test_factory();
+        let session = loopback_session(&root, 0, &sf).await;
+        let h = add_from(&session, &bencode_multifile_torrent("pack"), &root, None).await;
+        until("checked", &h, |h| state_name(h).0 == "downloading").await;
+        sf.release_write_handles(h.id(), &root);
+        let inner = sf.registry.lock().unwrap().get(&h.id()).unwrap().upgrade().unwrap();
+        let paths = [inner.full_path(0).unwrap(), inner.full_path(1).unwrap()];
+        let storage = SharedFsStorage { id: h.id(), inner, registry: sf.registry.clone(), writes_left: sf.writes_left.clone() };
+        for p in &paths {
+            std::fs::remove_file(p).unwrap(); // the old file is sparse
+        }
+        storage.pwrite_all(0, 1 << 20, b"x").unwrap();
+        storage.ensure_file_length(1, 1 << 20).unwrap();
+        for p in &paths {
+            assert!(std::fs::metadata(p).unwrap().file_attributes() & 0x200 != 0, "{p:?} is not sparse");
+        }
+        drop(storage);
+        session.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn no_room_for_the_whole_file_fails_the_first_write() {
@@ -1226,12 +1283,14 @@ mod tests {
         let session = loopback_session(&root, 0, &sf).await;
         let h = add_from(&session, &bencode_singlefile_torrent("disc.iso"), &root, None).await;
         until("checked", &h, |h| state_name(h).0 == "downloading").await;
-        sf.release_write_handles(h.id(), &root); // from here the file is opened without the sparse flag, as on an exFAT drive
+        NO_SPARSE.set(true); // as on an exFAT drive
+        sf.release_write_handles(h.id(), &root);
         let inner = sf.registry.lock().unwrap().get(&h.id()).unwrap().upgrade().unwrap();
         let storage = SharedFsStorage { id: h.id(), inner, registry: sf.registry.clone(), writes_left: sf.writes_left.clone() };
         std::fs::remove_file(root.join("disc.iso")).unwrap(); // the old file is sparse
         assert!(storage.ensure_file_length(0, 8 << 40).is_err()); // Windows refuses 8 TB at once and writes nothing
         let e = storage.pwrite_all(0, 0, b"x").unwrap_err();
+        NO_SPARSE.set(false); // with one test thread, all tests share it
         assert!(disk_full(&format!("{e:?}")));
         session.stop().await;
         let _ = std::fs::remove_dir_all(&root);
