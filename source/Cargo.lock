@@ -10,9 +10,9 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "adler32furious"
-version = "0.1.2"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a7de6b57eacbfc41e2b56113b8ddc1e884ec7f65c10f8613d90923444f195bc"
+checksum = "50728490b66730cd4c31f60e94bcc7e28cbbecd088a0896fa4356eae549dbcaf"
 
 [[package]]
 name = "aead"
@@ -92,7 +92,7 @@ dependencies = [
  "nom",
  "num-traits",
  "rusticata-macros",
- "thiserror 2.0.27",
+ "thiserror 2.0.30",
  "time",
 ]
 
@@ -121,9 +121,9 @@ dependencies = [
 
 [[package]]
 name = "async-compression"
-version = "0.4.57"
+version = "0.4.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "58e3bbe438e8211a5e23a8c2b89080a7cd774f0586bfd417683e303d70282afe"
+checksum = "ab8bb4a269271cc11658dd28c8f9910cac0fa23f57ac65c7bd256187850cea2e"
 dependencies = [
  "compression-codecs",
  "compression-core",
@@ -180,9 +180,9 @@ dependencies = [
 
 [[package]]
 name = "bitflags"
-version = "2.13.3"
+version = "2.13.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b5a669bcc736fea33ebf6dd91582933f8a3a409fec6b08e0a36d401736a86a6"
+checksum = "c2d47281998f4d2ec3a63acf067df95af90e24463102b0e318f2bc3a979722cf"
 
 [[package]]
 name = "block-buffer"
@@ -246,7 +246,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 [[package]]
 name = "cap-primitives"
 version = "4.0.3"
-source = "git+https://github.com/mornyeapp/Mornye?rev=0c926e9c7c7243979cc109fdd2af55e4c9f3d043#0c926e9c7c7243979cc109fdd2af55e4c9f3d043"
+source = "git+https://github.com/mornyeapp/Mornye?rev=0bd76338223e880efaf8da36e1c70749596ec9a3#0bd76338223e880efaf8da36e1c70749596ec9a3"
 dependencies = [
  "ambient-authority",
  "fs-set-times",
@@ -411,9 +411,9 @@ dependencies = [
 
 [[package]]
 name = "containr"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "834126aacfefb9a6acb64cfe38551c9043ef21f3b352b1b37b0d6c27e9ac0b88"
+checksum = "3e849206e9694744483b059db8d6b42f3b0fd4904f8698df9f68ed1b17adee82"
 dependencies = [
  "mp4-atom",
 ]
@@ -539,7 +539,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.12",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -664,7 +664,7 @@ checksum = "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -847,7 +847,7 @@ checksum = "9fb9654ba8355388abeb8dcb4fc62f511300867002afc858860463bdd9fe0c44"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -988,7 +988,7 @@ dependencies = [
  "once_cell",
  "rand",
  "ring",
- "thiserror 2.0.27",
+ "thiserror 2.0.30",
  "tinyvec",
  "tracing",
  "url",
@@ -1135,9 +1135,9 @@ dependencies = [
 
 [[package]]
 name = "hyper-util"
-version = "0.1.22"
+version = "0.1.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a"
+checksum = "3ed6bc133d1596e01ed1c7cffec4c4e3cf6de9ff0e22bd3e805c89977614a2a7"
 dependencies = [
  "bytes",
  "futures-channel",
@@ -1354,9 +1354,9 @@ dependencies = [
 
 [[package]]
 name = "inotify-sys"
-version = "0.1.8"
+version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c033f80b2c113cdf91ab7a33faa9cbc014726dcad99880c8609af2a370edf37d"
+checksum = "56d682c9eee8029e158d2940f6f62d5c44c2c17ad15cc30cf5072d1c5371e79f"
 dependencies = [
  "libc",
 ]
@@ -1425,7 +1425,7 @@ dependencies = [
  "jni-sys",
  "log",
  "simd_cesu8",
- "thiserror 2.0.27",
+ "thiserror 2.0.30",
  "windows-link 0.100.0",
 ]
 
@@ -1439,7 +1439,7 @@ dependencies = [
  "quote",
  "rustc_version",
  "simd_cesu8",
- "syn 3.0.12",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -1463,9 +1463,9 @@ dependencies = [
 
 [[package]]
 name = "js-sys"
-version = "0.3.108"
+version = "0.3.109"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33915f1f0a132c7128a9498205a2a52446ad796544e3e3b95dda059c48b7a849"
+checksum = "a1480b4ad6df5021934febb2496e2df2c0eaf8e9ae156d6abdf92aea7f95a111"
 dependencies = [
  "cfg-if",
  "futures-util",
@@ -1530,7 +1530,7 @@ dependencies = [
 [[package]]
 name = "libusb1-sys"
 version = "0.7.0"
-source = "git+https://github.com/mornyeapp/Mornye?rev=0c926e9c7c7243979cc109fdd2af55e4c9f3d043#0c926e9c7c7243979cc109fdd2af55e4c9f3d043"
+source = "git+https://github.com/mornyeapp/Mornye?rev=0bd76338223e880efaf8da36e1c70749596ec9a3#0bd76338223e880efaf8da36e1c70749596ec9a3"
 dependencies = [
  "cc",
  "libc",
@@ -1663,7 +1663,7 @@ dependencies = [
 [[package]]
 name = "mornye-cast"
 version = "0.1.0"
-source = "git+https://github.com/mornyeapp/Mornye?rev=0c926e9c7c7243979cc109fdd2af55e4c9f3d043#0c926e9c7c7243979cc109fdd2af55e4c9f3d043"
+source = "git+https://github.com/mornyeapp/Mornye?rev=0bd76338223e880efaf8da36e1c70749596ec9a3#0bd76338223e880efaf8da36e1c70749596ec9a3"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1689,7 +1689,7 @@ dependencies = [
 [[package]]
 name = "mornye-core"
 version = "0.1.0"
-source = "git+https://github.com/mornyeapp/Mornye?rev=0c926e9c7c7243979cc109fdd2af55e4c9f3d043#0c926e9c7c7243979cc109fdd2af55e4c9f3d043"
+source = "git+https://github.com/mornyeapp/Mornye?rev=0bd76338223e880efaf8da36e1c70749596ec9a3#0bd76338223e880efaf8da36e1c70749596ec9a3"
 dependencies = [
  "base64",
  "chardetng",
@@ -1716,7 +1716,7 @@ dependencies = [
 [[package]]
 name = "mornye-desktop"
 version = "0.1.0"
-source = "git+https://github.com/mornyeapp/Mornye?rev=0c926e9c7c7243979cc109fdd2af55e4c9f3d043#0c926e9c7c7243979cc109fdd2af55e4c9f3d043"
+source = "git+https://github.com/mornyeapp/Mornye?rev=0bd76338223e880efaf8da36e1c70749596ec9a3#0bd76338223e880efaf8da36e1c70749596ec9a3"
 dependencies = [
  "chrono",
  "getrandom 0.4.4",
@@ -1738,7 +1738,7 @@ dependencies = [
 [[package]]
 name = "mornye-extensions"
 version = "0.1.0"
-source = "git+https://github.com/mornyeapp/Mornye?rev=0c926e9c7c7243979cc109fdd2af55e4c9f3d043#0c926e9c7c7243979cc109fdd2af55e4c9f3d043"
+source = "git+https://github.com/mornyeapp/Mornye?rev=0bd76338223e880efaf8da36e1c70749596ec9a3#0bd76338223e880efaf8da36e1c70749596ec9a3"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1763,7 +1763,7 @@ dependencies = [
  "sha1",
  "sha2 0.11.3",
  "tempfile",
- "thiserror 2.0.27",
+ "thiserror 2.0.30",
  "time",
  "url",
  "windows-sys 0.101.0",
@@ -1775,7 +1775,7 @@ dependencies = [
 [[package]]
 name = "mornye-link"
 version = "0.1.0"
-source = "git+https://github.com/mornyeapp/Mornye?rev=0c926e9c7c7243979cc109fdd2af55e4c9f3d043#0c926e9c7c7243979cc109fdd2af55e4c9f3d043"
+source = "git+https://github.com/mornyeapp/Mornye?rev=0bd76338223e880efaf8da36e1c70749596ec9a3#0bd76338223e880efaf8da36e1c70749596ec9a3"
 dependencies = [
  "base64",
  "bytes",
@@ -1812,7 +1812,7 @@ dependencies = [
 [[package]]
 name = "mornye-mobile"
 version = "0.1.0"
-source = "git+https://github.com/mornyeapp/Mornye?rev=0c926e9c7c7243979cc109fdd2af55e4c9f3d043#0c926e9c7c7243979cc109fdd2af55e4c9f3d043"
+source = "git+https://github.com/mornyeapp/Mornye?rev=0bd76338223e880efaf8da36e1c70749596ec9a3#0bd76338223e880efaf8da36e1c70749596ec9a3"
 dependencies = [
  "base64",
  "chrono",
@@ -1823,6 +1823,7 @@ dependencies = [
  "mornye-extensions",
  "mornye-network",
  "mornye-providers",
+ "mornye-stems",
  "regex",
  "roxmltree",
  "rusqlite",
@@ -1832,7 +1833,8 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
- "thiserror 2.0.27",
+ "thiserror 2.0.30",
+ "tinyasr",
  "unicode-normalization",
  "url",
  "zeroize",
@@ -1842,7 +1844,7 @@ dependencies = [
 [[package]]
 name = "mornye-network"
 version = "0.1.0"
-source = "git+https://github.com/mornyeapp/Mornye?rev=0c926e9c7c7243979cc109fdd2af55e4c9f3d043#0c926e9c7c7243979cc109fdd2af55e4c9f3d043"
+source = "git+https://github.com/mornyeapp/Mornye?rev=0bd76338223e880efaf8da36e1c70749596ec9a3#0bd76338223e880efaf8da36e1c70749596ec9a3"
 dependencies = [
  "async-compression",
  "bytes",
@@ -1866,7 +1868,7 @@ dependencies = [
 [[package]]
 name = "mornye-providers"
 version = "0.1.0"
-source = "git+https://github.com/mornyeapp/Mornye?rev=0c926e9c7c7243979cc109fdd2af55e4c9f3d043#0c926e9c7c7243979cc109fdd2af55e4c9f3d043"
+source = "git+https://github.com/mornyeapp/Mornye?rev=0bd76338223e880efaf8da36e1c70749596ec9a3#0bd76338223e880efaf8da36e1c70749596ec9a3"
 dependencies = [
  "base64",
  "getrandom 0.4.4",
@@ -1879,8 +1881,17 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.27",
+ "thiserror 2.0.30",
  "url",
+]
+
+[[package]]
+name = "mornye-stems"
+version = "0.1.0"
+source = "git+https://github.com/mornyeapp/Mornye?rev=0bd76338223e880efaf8da36e1c70749596ec9a3#0bd76338223e880efaf8da36e1c70749596ec9a3"
+dependencies = [
+ "serde_json",
+ "thiserror 2.0.30",
 ]
 
 [[package]]
@@ -2456,7 +2467,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "rquickjs-core",
- "syn 3.0.12",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -2475,7 +2486,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
 dependencies = [
- "thiserror 2.0.27",
+ "thiserror 2.0.30",
 ]
 
 [[package]]
@@ -2519,7 +2530,7 @@ dependencies = [
 [[package]]
 name = "rustix"
 version = "1.1.7"
-source = "git+https://github.com/mornyeapp/Mornye?rev=0c926e9c7c7243979cc109fdd2af55e4c9f3d043#0c926e9c7c7243979cc109fdd2af55e4c9f3d043"
+source = "git+https://github.com/mornyeapp/Mornye?rev=0bd76338223e880efaf8da36e1c70749596ec9a3#0bd76338223e880efaf8da36e1c70749596ec9a3"
 dependencies = [
  "bitflags",
  "errno",
@@ -2724,14 +2735,14 @@ checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.15",
 ]
 
 [[package]]
 name = "serde_json"
-version = "1.0.157"
+version = "1.0.158"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+checksum = "32677bed4724cf5acfc0a6e253be59bdf934239bd35e0e5f7c67966db69bf39a"
 dependencies = [
  "itoa",
  "memchr",
@@ -2849,9 +2860,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smallvec"
-version = "1.16.7"
+version = "1.16.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
+checksum = "b6aa7f1a21ff270100763253ce249fb77ec7838eb9cf1607f9ce5c900478484e"
 
 [[package]]
 name = "socket-pktinfo"
@@ -3003,9 +3014,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "3.0.12"
+version = "3.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b72eeaa69e2cd64084ba427a92c2838858189ee7942021345e2e5cedf20f3ae5"
+checksum = "6748d478e5cb88a3b8c8c10c8fc0923473780cb4dd5daab8a4218d868aa75347"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3037,7 +3048,7 @@ checksum = "901704edd0dfe137f1987838ee4f259e4e063c31371bdb423f7ae38ec6f77f02"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -3073,11 +3084,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.27"
+version = "2.0.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
+checksum = "e72bd5725cd8a3a56d81a92de131c7ee547b4197a9936e3002faa58f2ab4fbf9"
 dependencies = [
- "thiserror-impl 2.0.27",
+ "thiserror-impl 2.0.30",
 ]
 
 [[package]]
@@ -3093,13 +3104,13 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.27"
+version = "2.0.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
+checksum = "8ae202eebd806adbad2b4f062a93543f8994f95f6fb710b3a6a57b4b1a3f6b38"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.15",
  "unicode-ident",
 ]
 
@@ -3134,6 +3145,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinyasr"
+version = "0.1.0"
+source = "git+https://github.com/mornyeapp/Mornye?rev=0bd76338223e880efaf8da36e1c70749596ec9a3#0bd76338223e880efaf8da36e1c70749596ec9a3"
+
+[[package]]
 name = "tinystr"
 version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3151,9 +3167,9 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.55.0"
+version = "1.55.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
+checksum = "a24fcb985fb3225094813ef0a31bf46ac93c9cae3c875f0930cf111b55c347ec"
 dependencies = [
  "bytes",
  "libc",
@@ -3173,7 +3189,7 @@ checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -3268,7 +3284,7 @@ checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -3296,7 +3312,7 @@ dependencies = [
  "log",
  "rand",
  "sha1",
- "thiserror 2.0.27",
+ "thiserror 2.0.30",
 ]
 
 [[package]]
@@ -3426,9 +3442,9 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "wasm-bindgen"
-version = "0.2.131"
+version = "0.2.132"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18e5f814917065b8ddd19846d13f505774b4a5467eecb0bbe8d4b09212855868"
+checksum = "45cc1476b9a4c61ec1b19912bdf1ccd03c8a8e4484e12ee90bc00f2cff4c3cbb"
 dependencies = [
  "cfg-if",
  "rustversion",
@@ -3438,9 +3454,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-macro"
-version = "0.2.131"
+version = "0.2.132"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d872aa2e0562d356030319721e531a8ed7d9a5993665fdbec34164f39b91b1a8"
+checksum = "442b7d8178db108ec5dda5f8e685c98e3b424dd1117af8e63273b572d6e8234c"
 dependencies = [
  "quote",
  "wasm-bindgen-macro-support",
@@ -3448,22 +3464,22 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-macro-support"
-version = "0.2.131"
+version = "0.2.132"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ee02243e690d838d8614750216a99a50c90d06273916bfe0fc863c708b95fe1"
+checksum = "5ba427587579bf98179c14059d8e1d2e5812770a37f20a65aeda29b9df624922"
 dependencies = [
  "bumpalo",
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.15",
  "wasm-bindgen-shared",
 ]
 
 [[package]]
 name = "wasm-bindgen-shared"
-version = "0.2.131"
+version = "0.2.132"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dade1fafdb9d96e4fe7a4797eab844745770c213fed7782d44f9315167bc87b4"
+checksum = "c9813275f14911f6a1794500ec1287dae4bfc2943f50e85aa6b1e9db1af7ed60"
 dependencies = [
  "unicode-ident",
 ]
@@ -3705,7 +3721,7 @@ dependencies = [
  "oid-registry",
  "ring",
  "rusticata-macros",
- "thiserror 2.0.27",
+ "thiserror 2.0.30",
  "time",
 ]
 
@@ -3744,7 +3760,7 @@ checksum = "ec8ebde2db3681e8c9980cc27822030e68752690ddfa9473e739aeb4dbde6d71"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.15",
  "synstructure 0.14.0",
 ]
 
@@ -3765,7 +3781,7 @@ checksum = "f75b4683f6c7f45248d4d64056a24298c6281e0993356d7d1b4a1a962ef10d4a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.15",
  "synstructure 0.14.0",
 ]
 
@@ -3819,7 +3835,7 @@ checksum = "c3743ddbf47738d929cd1ae2e199d40d0162979dfe31aef8ae646d2bf00bf97a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.15",
 ]
 
 [[package]]
